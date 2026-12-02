@@ -1,0 +1,267 @@
+// Muscle Fatigue Tracker - этап 2: фильтрация ЭМГ + оценка усталости
+// 3 ЭМГ-датчика на A0, A1, A2 -> Serial Plotter (38400 бод)
+//
+// Цепочка для каждого канала (частота опроса 500 Гц):
+//   АЦП -> ВЧ-фильтр 20 Гц -> гребенчатый режектор -> выпрямление -> НЧ-фильтр 4 Гц
+//          (4-й порядок:       (убирает наводку сети   (|x|)          (огибающая =
+//           смещение, дрейф,    50 Гц и её гармоники)                  "сила" мышцы)
+//           артефакты движения)
+//
+// Пока мышца напряжена, раз в секунду считаются два признака:
+//   - средняя частота ЭМГ (при усталости спектр сдвигается вниз) - главный признак;
+//   - средняя амплитуда (огибающая) - чтобы видеть, держится ли усилие.
+// Обе величины сравниваются с эталоном - их уровнем в начале сокращения.
+// Встроенный светодиод (пин 13) загорается, когда частота упала на FATIGUE_LIMIT %.
+//
+// Что показывать, выбирается буквой в строке "Type Message" плоттера:
+//   r - сырой сигнал, f - после фильтров, e - огибающая      (все 3 канала)
+//   n - средняя частота, Гц (0 - мышца расслаблена)          (все 3 канала)
+//   k - индекс усталости: падение частоты от начала, %       (все 3 канала)
+//   d - спад амплитуды от начала, %                          (все 3 канала)
+//   1, 2, 3 - один канал, все этапы сразу: raw, filt, env
+//   s - включить/выключить фиксированный масштаб графика
+char view = 'e';
+
+// Фиксированный масштаб. Serial Plotter сам подгоняет ось под данные и в покое
+// растягивает шум на весь экран. Две постоянные линии min и max не дают ему
+// сузить ось меньше заданных границ (галочки min/max в плоттере не снимать -
+// скрытая линия перестаёт учитываться в масштабе).
+bool fixedScale = true;
+
+void printScale() {
+  int lo, hi;
+  switch (view) {
+    case 'r': lo = 0;    hi = 700; break;  // сырой сигнал (смещение ~315)
+    case 'f': lo = -100; hi = 100; break;  // после фильтров
+    case 'n': lo = 0;    hi = 150; break;  // частота, Гц
+    case 'k': lo = -10;  hi = 30;  break;  // индекс усталости, %
+    case 'd': lo = -20;  hi = 80;  break;  // спад амплитуды, %
+    default:  lo = 0;    hi = 100; break;  // огибающая
+  }
+  Serial.print("\tmin:"); Serial.print(lo);
+  Serial.print("\tmax:"); Serial.print(hi);
+}
+
+const uint8_t PINS[3] = {A0, A1, A2};
+const uint8_t LED = 13;
+
+const unsigned long SAMPLE_US = 2000;  // опрос 500 раз в секунду
+const unsigned long PRINT_MS  = 20;    // вывод 50 раз в секунду ("тик")
+const float FS = 500.0;
+
+// ---------------------------------------------------------------- фильтры
+
+// Звено второго порядка (биквад), транспонированная прямая форма II
+struct Biquad {
+  float b0, b1, b2, a1, a2;  // коэффициенты
+  float z1, z2;              // память фильтра
+
+  float step(float x) {
+    float y = b0 * x + z1;
+    z1 = b1 * x - a1 * y + z2;
+    z2 = b2 * x - a2 * y;
+    return y;
+  }
+
+  // Выставить память так, будто на входе давно стоит постоянный уровень x0
+  // (для ВЧ-фильтра выход тогда сразу 0, без всплеска при включении)
+  void prime(float x0) {
+    z1 = -b0 * x0;
+    z2 = b2 * x0;
+  }
+};
+
+// Коэффициенты рассчитаны для частоты опроса 500 Гц.
+// ВЧ-фильтр - Баттерворт 4-го порядка (два звена подряд): ниже 20 Гц спадает
+// вдвое круче, чем 2-й порядок (-24 дБ на 10 Гц вместо -12), и лучше давит
+// артефакты движения проводов и кожи (5-20 Гц), которые тянули бы частоту вниз.
+#define HP_20HZ_A {0.80039356, -1.60078712, 0.80039356, -1.57523998, 0.62633426, 0, 0}  // ВЧ 20 Гц, звено 1 (Q = 0.54)
+#define HP_20HZ_B {0.89875730, -1.79751460, 0.89875730, -1.76882786, 0.82620133, 0, 0}  // ВЧ 20 Гц, звено 2 (Q = 1.31)
+#define LP_4HZ    {0.00060131,  0.00120262, 0.00060131, -1.90191356, 0.90431880, 0, 0}  // НЧ 4 Гц без выброса (Q = 0.5)
+
+Biquad highpassA[3] = {HP_20HZ_A, HP_20HZ_A, HP_20HZ_A};
+Biquad highpassB[3] = {HP_20HZ_B, HP_20HZ_B, HP_20HZ_B};
+Biquad lowpass[3]   = {LP_4HZ, LP_4HZ, LP_4HZ};
+
+// Гребенчатый режектор: сравнивает сигнал с тем, каким он был один период сети назад
+// (20 мс = 10 отсчётов). Всё, что повторяется каждые 20 мс, вычитается,
+// поэтому гасятся и 50 Гц, и гармоники 100, 150, 200, 250 Гц.
+const uint8_t MAINS_PERIOD = 10;
+float combMem[3][MAINS_PERIOD];
+uint8_t combPos;
+
+float comb(uint8_t ch, float x) {
+  float w = x + 0.5 * combMem[ch][combPos];
+  float y = 0.75 * (w - combMem[ch][combPos]);
+  combMem[ch][combPos] = w;
+  return y;
+}
+
+int   raw[3];        // отсчёт АЦП
+float filtered[3];   // ЭМГ после ВЧ-фильтра и режектора
+float envelope[3];   // огибающая
+float prevFilt[3];   // предыдущий отфильтрованный отсчёт (для производной)
+
+// ---------------------------------------------------------------- усталость
+
+// Начало и конец сокращения - по огибающей с задержкой по времени,
+// чтобы короткие выбросы шума не считались сокращением.
+// Пороги подобраны по записям: в покое огибающая ~1 (выбросы до 9 на доли секунды),
+// при напряжении 10-90.
+const float START_LEVEL = 6;    // выше - мышца напряжена...
+const int   START_TICKS = 15;   // ...если держится 0.3 с
+const float STOP_LEVEL  = 4;    // ниже - мышца расслаблена...
+const int   STOP_TICKS  = 50;   // ...если держится 1 с
+
+const int   WINDOW      = 500;  // окно расчёта: 1 с (500 отсчётов)
+const float SMOOTH      = 0.2;  // сглаживание по секундам (~5 с)
+const float FATIGUE_LIMIT = 8;  // падение частоты, %, при котором горит светодиод
+
+struct Channel {
+  bool  active;        // мышца напряжена
+  int   above, below;  // сколько тиков подряд огибающая выше START / ниже STOP
+  float sumX2;         // сумма квадратов сигнала за окно
+  float sumD2;         // сумма квадратов приращений (производной) за окно
+  float sumEnv;        // сумма огибающей за окно
+  int   count;         // отсчётов в окне
+  int   seconds;       // сколько полных секунд длится сокращение
+  float refFreq, refAmp;    // эталон: средние за 2-5-ю секунды сокращения
+  float freqS, ampS;        // сглаженные текущие значения
+  float freq;               // средняя частота за последнюю секунду, Гц
+  float fatigue;            // индекс усталости: падение частоты, %
+  float drop;               // спад амплитуды, %
+
+  // Средняя частота по формуле Райса: для сигнала с частотой f отношение
+  // "сила производной / сила сигнала" равно (2 sin(pi f / FS))^2.
+  // Отсюда f = FS/pi * asin(sqrt(sumD2/sumX2) / 2). Без БПФ - хватает двух сумм.
+  float meanFrequency() {
+    if (sumX2 <= 0) return 0;
+    float r = sqrt(sumD2 / sumX2) / 2;
+    if (r > 1) r = 1;
+    return FS / PI * asin(r);
+  }
+
+  void resetWindow() {
+    sumX2 = sumD2 = sumEnv = 0;
+    count = 0;
+  }
+};
+
+Channel chs[3];
+
+// Вызывается каждый тик (20 мс)
+void updateChannel(int i) {
+  Channel &c = chs[i];
+  float e = envelope[i];
+
+  if (!c.active) {
+    c.above = (e > START_LEVEL) ? c.above + 1 : 0;
+    if (c.above >= START_TICKS) {
+      c.active = true;
+      c.below = 0;
+      c.seconds = 0;
+      c.freq = c.fatigue = c.drop = 0;
+      c.resetWindow();
+    }
+    return;
+  }
+
+  c.below = (e < STOP_LEVEL) ? c.below + 1 : 0;
+  if (c.below >= STOP_TICKS) {
+    c.active = false;
+    c.above = 0;
+    c.freq = c.fatigue = c.drop = 0;
+    return;
+  }
+
+  if (c.count < WINDOW) return;  // секунда ещё не набралась
+
+  float f = c.meanFrequency();
+  float a = c.sumEnv / c.count;
+  c.resetWindow();
+  c.seconds++;
+  c.freq = f;
+
+  if (c.seconds == 1) return;                 // 1-я секунда - нарастание, пропускаем
+  if (c.seconds <= 5) {                       // 2-5-я секунды - набираем эталон
+    if (c.seconds == 2) c.refFreq = c.refAmp = 0;
+    c.refFreq += f / 4;
+    c.refAmp  += a / 4;
+    c.freqS = c.refFreq;
+    c.ampS  = c.refAmp;
+    return;
+  }
+  c.freqS += SMOOTH * (f - c.freqS);
+  c.ampS  += SMOOTH * (a - c.ampS);
+  c.fatigue = 100 * (1 - c.freqS / c.refFreq);
+  c.drop    = 100 * (1 - c.ampS / c.refAmp);
+}
+
+// ---------------------------------------------------------------- основной цикл
+
+unsigned long lastSample, lastPrint;
+
+void setup() {
+  Serial.begin(38400);
+  pinMode(LED, OUTPUT);
+  for (int i = 0; i < 3; i++) highpassA[i].prime(analogRead(PINS[i]));  // звено B получает 0 - его не трогаем
+  lastSample = micros();
+}
+
+void loop() {
+  if (micros() - lastSample >= SAMPLE_US) {
+    lastSample += SAMPLE_US;
+    for (int i = 0; i < 3; i++) {
+      raw[i] = analogRead(PINS[i]);
+      filtered[i] = comb(i, highpassB[i].step(highpassA[i].step(raw[i])));
+      envelope[i] = lowpass[i].step(fabs(filtered[i]));
+
+      Channel &c = chs[i];
+      if (c.active && c.count < WINDOW) {
+        float d = filtered[i] - prevFilt[i];
+        c.sumX2  += filtered[i] * filtered[i];
+        c.sumD2  += d * d;
+        c.sumEnv += envelope[i];
+        c.count++;
+      }
+      prevFilt[i] = filtered[i];
+    }
+    combPos = (combPos + 1) % MAINS_PERIOD;
+  }
+
+  if (Serial.available()) {
+    char c = Serial.read();
+    if (c == 's') fixedScale = !fixedScale;
+    else if (c == 'r' || c == 'f' || c == 'e' || c == 'n' || c == 'k' || c == 'd' || (c >= '1' && c <= '3')) view = c;
+  }
+
+  if (millis() - lastPrint >= PRINT_MS) {
+    lastPrint = millis();
+    bool tired = false;
+    for (int i = 0; i < 3; i++) {
+      updateChannel(i);
+      if (chs[i].active && chs[i].fatigue >= FATIGUE_LIMIT) tired = true;
+    }
+    digitalWrite(LED, tired ? HIGH : LOW);
+
+    if (view >= '1' && view <= '3') {
+      int i = view - '1';
+      Serial.print("raw:");   Serial.print(raw[i]);
+      Serial.print("\tfilt:"); Serial.print(filtered[i]);
+      Serial.print("\tenv:");  Serial.println(envelope[i]);
+    } else {
+      for (int i = 0; i < 3; i++) {
+        Serial.print(i == 0 ? "ch1:" : (i == 1 ? "ch2:" : "ch3:"));
+        if (view == 'r')      Serial.print(raw[i]);
+        else if (view == 'f') Serial.print(filtered[i]);
+        else if (view == 'n') Serial.print(chs[i].freq);
+        else if (view == 'k') Serial.print(chs[i].fatigue);
+        else if (view == 'd') Serial.print(chs[i].drop);
+        else                  Serial.print(envelope[i]);
+        if (i < 2) Serial.print("\t");
+      }
+      if (fixedScale) printScale();
+      Serial.println();
+    }
+  }
+}

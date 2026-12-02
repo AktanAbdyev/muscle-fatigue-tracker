@@ -1,0 +1,6 @@
+build/
+out/
+*.exe
+*.pgm
+*.hex
+*.elf
