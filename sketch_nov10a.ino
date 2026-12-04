@@ -25,6 +25,15 @@
 // словами, частота и амплитуда в начале и в конце, время работы. Итог виден,
 // пока мышца снова не напряжётся дольше 2 с.
 //
+// Общее состояние мышцы (восстановлена / устала) - между подходами.
+// Первый подход после включения - эталон: средняя частота его первых 5 секунд
+// (мышца отдохнувшая). В начале каждого следующего подхода с тем же грузом
+// частота сравнивается с эталоном: если она ниже на 8% и больше - мышца не
+// восстановилась, если меньше чем на 5% - восстановилась. Подход, который
+// закончился усталостью 8% и больше, сразу переводит в "устали". Сравнение
+// не делается, если усилие сильно отличается от эталонного (частота зависит
+// от силы) или датчик был в упоре. Состояние меняет только замер, не таймер.
+//
 // Что показывать, выбирается буквой в строке "Type Message" плоттера:
 //   r - сырой сигнал, f - после фильтров                     (все 3 датчика)
 //   e - огибающая трёх датчиков и общая напряжённость (all)
@@ -34,7 +43,8 @@
 //   1, 2, 3 - один канал, все этапы сразу: raw, filt, env
 //   s - включить/выключить фиксированный масштаб графика
 //   t - одна строка диагностики: потери отсчётов, очередь, память, дисплей
-//   i - итог последнего измерения (то же, что на экране итога)
+//   i - итог последнего измерения (то же, что на экране итога) и общее состояние
+//   c - сбросить эталон: следующий подход станет новым эталоном
 //
 // Три датчика дают одно общее измерение: частота считается по их общим
 // суммам, напряжённость - средняя огибающая, сокращение начинается, когда
@@ -200,6 +210,12 @@ const int   MIN_POINTS  = 9;    // прямую по меньшему числу
 const float LEVEL_MEDIUM = 15;
 const float LEVEL_STRONG = 25;  // ниже FATIGUE_LIMIT - усталости нет
 
+// Начало подхода для сравнения с эталоном: средняя частота и амплитуда первых
+// CHECK_POINTS секунд в прямой (со 2-й по 6-ю секунду). Не начало прямой:
+// на коротком проверочном подходе её сильно качает шум, а среднее устойчивее
+// и одинаково считается в эталоне и в проверке.
+const uint8_t CHECK_POINTS = 5;
+
 int roundInt(float x) { return (int)(x < 0 ? x - 0.5 : x + 0.5); }
 
 // Мышца целиком: три датчика дают одно измерение
@@ -223,6 +239,8 @@ struct Muscle {
   float fatigue;            // индекс усталости: падение частоты, %
   float drop;               // спад амплитуды, %
   bool  shortTry;           // было сокращение, но слишком короткое для оценки
+  float startF, startA;     // суммы частоты и амплитуды первых CHECK_POINTS секунд
+  bool  startSat;           // в эти секунды какой-то датчик был в упоре
   // Итог работы - показывается после расслабления
   bool  hasResult;
   int   resFatigue;         // индекс усталости, %
@@ -237,6 +255,8 @@ struct Muscle {
     mx = mf = ma = sxx = sxf = sxa = 0;
     fatigue = drop = 0;
     shortTry = false;
+    startF = startA = 0;
+    startSat = false;
   }
 
   // Добавить секунду x с частотой f и амплитудой a
@@ -244,6 +264,7 @@ struct Muscle {
     if (n == 0) x0 = x;
     x1 = x;
     n++;
+    if (n <= CHECK_POINTS) { startF += f; startA += a; }
     float dx = x - mx;
     mx  += dx / n;
     mf  += (f - mf) / n;
@@ -274,8 +295,8 @@ struct Muscle {
       resFreq1   = roundInt(lineF(x1));
       resAmp     = roundInt(-drop);
       resWork    = work;
-    } else if (work >= 2) {
-      shortTry = true;            // мало для эталона - подсказать держать дольше
+    } else if (work >= 2 && n < CHECK_POINTS) {
+      shortTry = true;            // ничего не измерено - подсказать держать дольше
     }
   }
 
@@ -309,6 +330,89 @@ const int SAT_LIMIT = 25;       // больше 5% отсчётов за сек�
 int  satCount[3], satTotal;
 bool saturated[3];
 
+// ---------------------------------------------------------------- общее состояние
+
+// Мышца восстановлена или устала - между подходами, а не внутри одного.
+// Эталон - начало первого подхода после включения (мышца отдохнувшая).
+// "Отставание" - на сколько % частота ниже эталона по последнему замеру.
+const float TIRED_LEVEL     = 8;    // отставание с этого % - мышцы устали (= FATIGUE_LIMIT)
+const float RECOVERED_LEVEL = 5;    // меньше - восстановились. Между 5 и 8 состояние
+                                    // не меняется: разброс среднего за 5 с ~2-3%
+                                    // (по записи data/live_hold_2026-12-02.tsv)
+// Частота зависит от силы, поэтому сравнивать можно только подходы с похожим
+// усилием (тот же груз). Верхняя граница шире: у уставшей мышцы при том же грузе
+// амплитуда выше (включаются новые двигательные единицы) - это не другой груз.
+const float EFFORT_LOW  = 0.7;
+const float EFFORT_HIGH = 1.5;
+
+enum { ST_UNKNOWN, ST_RECOVERED, ST_TIRED };                  // состояние
+enum { CHK_NONE, CHK_REF, CHK_START, CHK_END, CHK_EFFORT, CHK_SAT };  // чем оно получено
+
+struct Condition {
+  uint8_t state = ST_UNKNOWN;
+  uint8_t check = CHK_NONE;  // последний замер
+  float fRef, aRef;          // эталон: частота, Гц, и амплитуда начала подхода
+  float startDef;            // отставание в начале текущего подхода, %
+  bool  startOk;             // в начале текущего подхода сравнение удалось
+  int   deficit;             // отставание по последнему удачному замеру, %
+  bool  rested;              // был хоть один подход - идёт отдых
+  unsigned long restFrom;    // когда закончился последний подход, мс
+
+  // Решение по отставанию def, %, с запасом между границами (гистерезис)
+  void judge(float def) {
+    deficit = roundInt(def);
+    if (def >= TIRED_LEVEL) state = ST_TIRED;
+    else if (def < RECOVERED_LEVEL || state == ST_UNKNOWN) state = ST_RECOVERED;
+  }
+
+  // Набрались первые секунды подхода: частота f, амплитуда a
+  void checkStart(float f, float a, bool sat) {
+    startOk = false;
+    if (sat) { check = CHK_SAT; return; }      // датчик в упоре - замер неверный
+    if (fRef <= 0) {                           // первый подход - эталон
+      fRef = f; aRef = a;
+      startDef = 0; startOk = true;
+      check = CHK_REF;
+      judge(0);
+      return;
+    }
+    float r = a / aRef;
+    if (r < EFFORT_LOW || r > EFFORT_HIGH) { check = CHK_EFFORT; return; }
+    float def = 100 * (1 - f / fRef);
+    // Частота выше эталона: эталон был снят не совсем отдохнувшей мышцей.
+    // Поднимаем его на половину разницы, а не до нового значения, чтобы один
+    // случайно высокий замер не делал все следующие "уставшими".
+    if (def < 0) {
+      fRef += 0.5 * (f - fRef);
+      aRef += 0.5 * (a - aRef);
+      def = 100 * (1 - f / fRef);
+    }
+    startDef = def; startOk = true;
+    check = CHK_START;
+    judge(def);
+  }
+
+  // Подход закончился, индекс усталости внутри него fatigue, %.
+  // Отставание в конце = начало подхода и падение за подход вместе:
+  // f_конец / f_эталон = (1 - D/100) * (1 - F/100)
+  void endOfHold(float fatigue) {
+    float def = startOk ? 100 - (100 - startDef) * (100 - fatigue) / 100 : fatigue;
+    // Без удачного сравнения в начале можно сказать только "устали"
+    if (startOk || def >= TIRED_LEVEL) { check = CHK_END; judge(def); }
+  }
+
+  void reset() {
+    state = ST_UNKNOWN;
+    check = CHK_NONE;
+    fRef = 0;
+    startOk = false;
+  }
+
+  int restSeconds() { return rested ? (millis() - restFrom) / 1000 : 0; }
+};
+
+Condition cond;
+
 // Вызывается каждый тик (20 мс)
 void updateMuscle() {
   Muscle &c = mus;
@@ -337,8 +441,12 @@ void updateMuscle() {
     c.above = 0;
     c.freq = 0;
     c.finishContraction();
+    if (c.ready()) cond.endOfHold(c.fatigue);
+    if (c.work >= 2) { cond.rested = true; cond.restFrom = millis(); }
     return;
   }
+  if (c.n < CHECK_POINTS)                       // начало подхода - следим за упором
+    for (int i = 0; i < 3; i++) if (saturated[i]) c.startSat = true;
 
   if (c.count < WINDOW) return;  // секунда ещё не набралась
 
@@ -356,6 +464,8 @@ void updateMuscle() {
   else if (a < MIN_AMP * c.ampS) return;      // почти расслаблена - в прямую не берём
   else c.ampS += SMOOTH * (a - c.ampS);
   c.addPoint(c.work, f, a);
+  if (c.n == CHECK_POINTS)                      // начало подхода набралось - сравнить с эталоном
+    cond.checkStart(c.startF / CHECK_POINTS, c.startA / CHECK_POINTS, c.startSat);
   if (c.ready()) c.updateIndex();
 }
 
@@ -409,7 +519,47 @@ void composeResult() {
   oled.print(6, 14, F("%"));
   if (c.resAmp <= -30) oled.print(6, 16, F("!"));  // усилие ослабло - индекс менее надёжен
 
-  oled.print(7, 0, F("НАПРЯГИТЕ ДЛЯ ПОВТОРА"));
+  // Внизу - общее состояние (подробно - на соседней странице)
+  if (cond.state == ST_UNKNOWN)     oled.print(7, 0, F("НАПРЯГИТЕ ДЛЯ ПОВТОРА"));
+  else if (cond.state == ST_TIRED)  oled.printCentered(7, F("МЫШЦЫ УСТАЛИ"));
+  else                              oled.printCentered(7, F("МЫШЦЫ ВОССТАНОВЛЕНЫ"));
+}
+
+// Экран общего состояния между подходами:
+//   СОСТОЯНИЕ МЫШЦ  03:10  (время отдыха после последнего подхода)
+//          -12%            (крупно: частота ниже эталона на 12%)
+//      МЫШЦЫ УСТАЛИ
+//   ОТ ЭТАЛОНА  92 ГЦ
+//   ПО НАЧАЛУ ПОДХОДА      (чем получена оценка)
+//   ОТДЫХ, ПОТОМ ПРОВЕРКА
+void composeCondition() {
+  Condition &s = cond;
+  Muscle &c = mus;
+
+  oled.print(0, 0, F("СОСТОЯНИЕ МЫШЦ"));
+  printTime(0, s.restSeconds());
+  oled.inverse[0] = true;
+
+  oled.printBig(1, -s.deficit, true);  // "+" - частота выше эталона
+  bool tired = s.state == ST_TIRED;
+  oled.printCentered(4, tired ? F("МЫШЦЫ УСТАЛИ") : F("МЫШЦЫ ВОССТАНОВЛЕНЫ"));
+  oled.inverse[4] = tired;
+
+  oled.print(5, 0, F("ОТ ЭТАЛОНА"));
+  oled.printInt(5, 14, roundInt(s.fRef));
+  oled.print(5, 16, F("ГЦ"));
+
+  switch (s.check) {
+    case CHK_REF:    oled.print(6, 0, F("ЭТАЛОН ЗАПИСАН"));        break;
+    case CHK_START:  oled.print(6, 0, F("ПО НАЧАЛУ ПОДХОДА"));     break;
+    case CHK_END:    oled.print(6, 0, F("ПО КОНЦУ ПОДХОДА"));      break;
+    case CHK_EFFORT: oled.print(6, 0, F("ДРУГОЕ УСИЛИЕ: ПОВТОР")); break;
+    case CHK_SAT:    oled.print(6, 0, F("УПОР ДАТЧИКА: ПОВТОР"));  break;
+  }
+
+  if (c.shortTry)  oled.print(7, 0, F("ДЕРЖИТЕ ДОЛЬШЕ 10 С"));
+  else if (tired)  oled.print(7, 0, F("ОТДЫХ, ПОТОМ ПРОВЕРКА"));
+  else             oled.print(7, 0, F("МОЖНО НАГРУЖАТЬ"));
 }
 
 // Экран во время работы и в покое:
@@ -423,8 +573,13 @@ void composeScreen() {
   oled.clear();
   Muscle &c = mus;
 
-  // Мышца расслаблена, а измерение уже было - показываем итог
-  if (!c.active && c.hasResult) { composeResult(); return; }
+  // Мышца расслаблена: итог последнего подхода и общее состояние.
+  // Если есть и то и другое - по очереди, по 4 с
+  if (!c.active) {
+    bool known = cond.state != ST_UNKNOWN;
+    if (c.hasResult && (!known || (millis() / 4000) % 2 == 0)) { composeResult(); return; }
+    if (known) { composeCondition(); return; }
+  }
 
   bool ready = c.active && c.ready();
   oled.print(0, 0, F("УСТАЛОСТЬ МЫШЦ"));
@@ -445,7 +600,10 @@ void composeScreen() {
   if (ready)            oled.printBig(3, roundInt(c.fatigue));
   else if (c.active)    oled.printCentered(4, F("ЗАМЕР"));
   else if (c.shortTry)  oled.printCentered(4, F("ДЕРЖИТЕ ДОЛЬШЕ 10 С"));
-  else                  oled.printCentered(4, F("НАПРЯГИТЕ МЫШЦУ"));
+  else {
+    oled.printCentered(4, F("НАПРЯГИТЕ МЫШЦУ"));
+    oled.print(6, 0, F("ПЕРВЫЙ ПОДХОД: ЭТАЛОН"));  // эталона ещё нет
+  }
 
   if (c.active) {
     oled.print(6, 0, F("ЧАСТОТА"));
@@ -525,8 +683,10 @@ void processSample() {
 
 void updateTick() {
   updateMuscle();
+  // Горит - устала во время подхода; мигает раз в 2 с - в покое мышцы не восстановились
   bool tired = mus.active && mus.ready() && mus.fatigue >= FATIGUE_LIMIT;
-  digitalWrite(LED, tired ? HIGH : LOW);
+  bool notRecovered = !mus.active && cond.state == ST_TIRED && (millis() & 1024);
+  digitalWrite(LED, tired || notRecovered ? HIGH : LOW);
   printDue = true;
 }
 
@@ -543,12 +703,23 @@ void printDiagnostics() {
 void printResults() {
   Muscle &c = mus;
   Serial.print(F("# result"));
-  if (!c.hasResult) { Serial.println(F(" -")); return; }
-  Serial.print(F(" fatigue:")); Serial.print(c.resFatigue);
-  Serial.print(F("% freq:"));   Serial.print(c.resFreq0);
-  Serial.print('>');            Serial.print(c.resFreq1);
-  Serial.print(F(" amp:"));     Serial.print(c.resAmp);
-  Serial.print(F("% work:"));   Serial.println(c.resWork);
+  if (!c.hasResult) Serial.print(F(" -"));
+  else {
+    Serial.print(F(" fatigue:")); Serial.print(c.resFatigue);
+    Serial.print(F("% freq:"));   Serial.print(c.resFreq0);
+    Serial.print('>');            Serial.print(c.resFreq1);
+    Serial.print(F(" amp:"));     Serial.print(c.resAmp);
+    Serial.print(F("% work:"));   Serial.print(c.resWork);
+  }
+  // Общее состояние: recovered / tired / unknown, отставание от эталона,
+  // эталон, чем получено (0 нет, 1 эталон, 2 начало, 3 конец, 4 усилие, 5 упор), отдых
+  Condition &s = cond;
+  Serial.print(F(" state:"));
+  Serial.print(s.state == ST_TIRED ? F("tired") : s.state == ST_RECOVERED ? F("recovered") : F("unknown"));
+  Serial.print(F(" def:"));   Serial.print(s.deficit);
+  Serial.print(F("% ref:"));  Serial.print(roundInt(s.fRef));
+  Serial.print(F(" check:")); Serial.print(s.check);
+  Serial.print(F(" rest:"));  Serial.println(s.restSeconds());
 }
 
 void printLine() {
@@ -610,6 +781,7 @@ void loop() {
     if (c == 's') fixedScale = !fixedScale;
     else if (c == 't') printDiagnostics();
     else if (c == 'i') printResults();
+    else if (c == 'c') { cond.reset(); Serial.println(F("# reference reset")); }
     else if (c == 'r' || c == 'f' || c == 'e' || c == 'n' || c == 'k' || c == 'd' || (c >= '1' && c <= '3')) view = c;
   }
 

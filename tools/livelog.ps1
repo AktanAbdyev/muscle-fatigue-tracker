@@ -1,14 +1,15 @@
 param([string]$Out, [int]$Seconds = 180)
-# Каждую секунду - новый вид (огибающая / частота / индекс), строки с отметкой времени
+# Каждую секунду - новый вид (огибающая / частота / индекс), строки с отметкой времени;
+# каждую 4-ю секунду - итог и общее состояние (i), вид при этом не меняется
 $p = New-Object System.IO.Ports.SerialPort COM12, 38400
 $p.Open()
 $p.DiscardInBuffer()
 $sw = [Diagnostics.Stopwatch]::StartNew()
 $w = New-Object System.IO.StreamWriter($Out, $false)
-$views = @('e', 'n', 'k')
+$views = @('e', 'n', 'k', 'i')
 $k = 0
 while ($sw.Elapsed.TotalSeconds -lt $Seconds) {
-  $v = $views[$k % 3]
+  $v = $views[$k % 4]
   $p.Write($v)
   Start-Sleep -Milliseconds 1000
   $t = [math]::Round($sw.Elapsed.TotalSeconds, 1)

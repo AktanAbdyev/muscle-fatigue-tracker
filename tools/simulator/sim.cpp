@@ -24,7 +24,8 @@ int signal_(int ch, double t){
   if (t>=t0 && t<t1){ double k=(t-t0)/(t1-t0);
     double f = ch==1?85:90-20*k, a = ch==2?60-40*k:60; ph[ch]+=2*M_PI*f*dt; v += a*sin(ph[ch]); }
   if (scen=="sat" && ch==0 && t>50 && t<54) v=0;
-  if (t>=56 && t<70) { ph[ch]+=2*M_PI*88*dt; v+=50*sin(ph[ch]); }
+  // второй подход: base - мышца восстановилась (88 Гц), tired - нет (76 Гц)
+  if (t>=56 && t<70) { ph[ch]+=2*M_PI*(scen=="tired"?76:88)*dt; v+=50*sin(ph[ch]); }
   int r=(int)lround(v); return r<0?0:r>1023?1023:r;
 }
 // --- периферия

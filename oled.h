@@ -133,13 +133,15 @@ class Oled {
     if (c >= 0 && (neg || pos)) text[row][c] = glyph(neg ? '-' : '+');
   }
 
-  // Крупное число со знаком % (в 3 раза больше обычного) по центру строк row..row+2
-  void printBig(uint8_t row, int v) {
+  // Крупное число со знаком % (в 3 раза больше обычного) по центру строк row..row+2.
+  // plus - писать "+" перед положительным числом
+  void printBig(uint8_t row, int v, bool plus = false) {
     if (v > 999) v = 999;
     if (v < -99) v = -99;
     bigRow = row;
     bigLen = 0;
     if (v < 0) { big[bigLen++] = glyph('-'); v = -v; }
+    else if (plus && v > 0) big[bigLen++] = glyph('+');
     uint8_t d[3], n = 0;
     do { d[n++] = v % 10; v /= 10; } while (v);
     while (n) big[bigLen++] = DIGIT0 + d[--n];
